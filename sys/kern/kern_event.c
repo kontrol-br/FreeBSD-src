@@ -50,6 +50,7 @@
 #include <sys/filedesc.h>
 #include <sys/filio.h>
 #include <sys/fcntl.h>
+#include <sys/imgact.h>
 #include <sys/jail.h>
 #include <sys/jaildesc.h>
 #include <sys/kthread.h>
@@ -801,7 +802,8 @@ struct kq_timer_cb_data {
 	sbintime_t to;		/* precalculated timer period, 0 for abs */
 };
 
-#define	KQ_TIMER_CB_ENQUEUED	0x01
+#define	KQ_TIMER_CB_ENQUEUED	0x01	/* in queue of stopped timers */
+#define	KQ_TIMER_CB_DETACHING	0x02	/* detach started, don't requeue */
 
 static void
 kqtimer_sched_callout(struct kq_timer_cb_data *kc)
@@ -869,7 +871,8 @@ filt_timerexpire_l(struct knote *kn, bool proc_locked)
 		if (!proc_locked)
 			PROC_LOCK(p);
 		if (P_SHOULDSTOP(p) || P_KILLED(p)) {
-			if ((kc->flags & KQ_TIMER_CB_ENQUEUED) == 0) {
+			if ((kc->flags & (KQ_TIMER_CB_ENQUEUED |
+			    KQ_TIMER_CB_DETACHING)) == 0) {
 				/*
 				 * Insert into head so that
 				 * kqtimer_proc_continue() does not
@@ -976,7 +979,8 @@ filt_timercopy(struct knote *kn, struct proc *p)
 	kn->kn_ptr.p_v = kc = malloc(sizeof(*kc), M_KQUEUE, M_WAITOK);
 	kc->kn = kn;
 	kc->p = p;
-	kc->flags = kc_src->flags & ~KQ_TIMER_CB_ENQUEUED;
+	kc->flags = kc_src->flags &
+	    ~(KQ_TIMER_CB_ENQUEUED | KQ_TIMER_CB_DETACHING);
 	kc->next = kc_src->next;
 	kc->to = kc_src->to;
 	kc->cpuid = PCPU_GET(cpuid);
@@ -1006,24 +1010,16 @@ filt_timerdetach(struct knote *kn)
 {
 	struct kq_timer_cb_data *kc;
 	unsigned int old __unused;
-	bool pending;
 
 	kc = kn->kn_ptr.p_v;
-	do {
-		callout_drain(&kc->c);
-
-		/*
-		 * kqtimer_proc_continue() might have rescheduled this callout.
-		 * Double-check, using the process mutex as an interlock.
-		 */
-		PROC_LOCK(kc->p);
-		if ((kc->flags & KQ_TIMER_CB_ENQUEUED) != 0) {
-			kc->flags &= ~KQ_TIMER_CB_ENQUEUED;
-			TAILQ_REMOVE(&kc->p->p_kqtim_stop, kc, link);
-		}
-		pending = callout_pending(&kc->c);
-		PROC_UNLOCK(kc->p);
-	} while (pending);
+	PROC_LOCK(kc->p);
+	kc->flags |= KQ_TIMER_CB_DETACHING;
+	if ((kc->flags & KQ_TIMER_CB_ENQUEUED) != 0) {
+		kc->flags &= ~KQ_TIMER_CB_ENQUEUED;
+		TAILQ_REMOVE(&kc->p->p_kqtim_stop, kc, link);
+	}
+	PROC_UNLOCK(kc->p);
+	callout_drain(&kc->c);
 	free(kc, M_KQUEUE);
 	old = atomic_fetchadd_int(&kq_ncallouts, -1);
 	KASSERT(old > 0, ("Number of callouts cannot become negative"));
@@ -3034,26 +3030,48 @@ kqueue_fork_alloc(struct filedesc *fdp, struct file *fp, struct file **fp1,
 }
 
 static void
-kqueue_fork_copy_knote(struct kqueue *kq1, struct knote *kn, struct proc *p1,
-    struct filedesc *fdp)
+kqueue_fork_copy_knote(struct kqueue *kq, struct kqueue *kq1, struct knote *kn,
+    struct proc *p1, struct filedesc *fdp)
 {
 	struct knote *kn1;
+	struct knlist *knl;
 	const struct filterops *fop;
 	int error;
+	bool enqueue;
 
+	KASSERT(kn->kn_influx != 0,
+	    ("%s: knote %p not in flux", __func__, kn));
+	KASSERT((kn->kn_status & KN_DETACHED) == 0,
+	    ("%s: knote %p not detached", __func__, kn));
+	KASSERT((kn->kn_status & KN_MARKER) == 0,
+	    ("%s: knote %p not detached", __func__, kn));
+
+	if ((kn->kn_status & KN_KQUEUE) != 0) {
+		/*
+		 * We cannot hold references to a kqueue outside of the process
+		 * itself, kqueue_close() does not handle this possibility.
+		 */
+		return;
+	}
 	fop = kn->kn_fop;
 	if (fop->f_copy == NULL || (fop->f_isfd &&
-	    fdp->fd_files->fdt_ofiles[kn->kn_kevent.ident].fde_file == NULL))
+	    ((unsigned int)fdp->fd_files->fdt_nfiles <= kn->kn_kevent.ident ||
+	    fdp->fd_files->fdt_ofiles[kn->kn_kevent.ident].fde_file == NULL)))
 		return;
 	error = kqueue_expand(kq1, fop, kn->kn_kevent.ident, M_WAITOK);
 	if (error != 0)
 		return;
 
 	kn1 = knote_alloc(M_WAITOK);
+
+	knl = kn_list_lock(kn);
+	KQ_LOCK(kq);
 	*kn1 = *kn;
-	kn1->kn_status |= KN_DETACHED;
-	kn1->kn_status &= ~KN_QUEUED;
+	KQ_UNLOCK(kq);
+	kn_list_unlock(knl);
+	kn1->kn_status = KN_DETACHED | (kn1->kn_status & KN_CPONFORK);
 	kn1->kn_kq = kq1;
+	kn1->kn_knlist = NULL;
 	error = fop->f_copy(kn1, p1);
 	if (error != 0) {
 		knote_free(kn1);
@@ -3066,27 +3084,45 @@ kqueue_fork_copy_knote(struct kqueue *kq1, struct knote *kn, struct proc *p1,
 		knote_free(kn1);
 		return;
 	}
-	if (kn->kn_knlist != NULL)
-		knlist_add(kn->kn_knlist, kn1, 0);
+	if (kn->kn_knlist != NULL) {
+		knl = kn_list_lock(kn);
+		knlist_add(kn->kn_knlist, kn1, 1);
+	} else {
+		knl = NULL;
+	}
+	enqueue = kn->kn_fop->f_event(kn1, 0) != 0;
+	kn_list_unlock(knl);
+
 	KQ_LOCK(kq1);
 	knote_attach(kn1, kq1);
 	kn1->kn_influx = 0;
-	if ((kn->kn_status & KN_QUEUED) != 0)
+	if (enqueue && (kn1->kn_status & KN_QUEUED) == 0)
 		knote_enqueue(kn1);
 	KQ_UNLOCK(kq1);
 }
 
+enum klist_which {
+	KLIST_FD,
+	KLIST_HASH,
+};
+
+static struct klist *
+kqueue_list(struct kqueue *kq, enum klist_which which, int i)
+{
+	return (which == KLIST_FD ? &kq->kq_knlist[i] : &kq->kq_knhash[i]);
+}
+
 static void
-kqueue_fork_copy_list(struct klist *knlist, struct knote *marker,
+kqueue_fork_copy_list(enum klist_which which, int i, struct knote *marker,
     struct kqueue *kq, struct kqueue *kq1, struct proc *p1,
     struct filedesc *fdp)
 {
 	struct knote *kn;
 
 	KQ_OWNED(kq);
-	kn = SLIST_FIRST(knlist);
+	kn = SLIST_FIRST(kqueue_list(kq, which, i));
 	while (kn != NULL) {
-		if ((kn->kn_status & KN_DETACHED) != 0 ||
+		if ((kn->kn_status & (KN_DETACHED | KN_MARKER)) != 0 ||
 		    (kn_in_flux(kn) && (kn->kn_status & KN_SCAN) == 0)) {
 			kn = SLIST_NEXT(kn, kn_link);
 			continue;
@@ -3094,12 +3130,12 @@ kqueue_fork_copy_list(struct klist *knlist, struct knote *marker,
 		kn_enter_flux(kn);
 		SLIST_INSERT_AFTER(kn, marker, kn_link);
 		KQ_UNLOCK(kq);
-		kqueue_fork_copy_knote(kq1, kn, p1, fdp);
+		kqueue_fork_copy_knote(kq, kq1, kn, p1, fdp);
 		KQ_LOCK(kq);
 		kn_leave_flux(kn);
 		kn = SLIST_NEXT(marker, kn_link);
 		/* XXXKIB switch kn_link to LIST? */
-		SLIST_REMOVE(knlist, marker, knote, kn_link);
+		SLIST_REMOVE(kqueue_list(kq, which, i), marker, knote, kn_link);
 	}
 }
 
@@ -3122,13 +3158,12 @@ kqueue_fork_copy(struct filedesc *fdp, struct file *fp, struct file *fp1,
 
 	KQ_LOCK(kq);
 	for (i = 0; i < kq->kq_knlistsize; i++) {
-		kqueue_fork_copy_list(&kq->kq_knlist[i], marker, kq, kq1,
-		    p1, fdp);
+		kqueue_fork_copy_list(KLIST_FD, i, marker, kq, kq1, p1, fdp);
 	}
 	if (kq->kq_knhashmask != 0) {
 		for (i = 0; i <= kq->kq_knhashmask; i++) {
-			kqueue_fork_copy_list(&kq->kq_knhash[i], marker, kq,
-			    kq1, p1, fdp);
+			kqueue_fork_copy_list(KLIST_HASH, i, marker, kq, kq1,
+			    p1, fdp);
 		}
 	}
 	kqueue_release(kq, 1);
@@ -3339,16 +3374,23 @@ sysctl_kern_proc_kqueue(SYSCTL_HANDLER_ARGS)
 	if ((u_int)arg2 > 2 || (u_int)arg2 == 0)
 		return (EINVAL);
 
-	error = pget((pid_t)name[0], PGET_HOLD | PGET_CANDEBUG, &p);
-	if (error != 0)
-		return (error);
-
 	td = curthread;
 #ifdef COMPAT_FREEBSD32
 	compat32 = SV_CURPROC_FLAG(SV_ILP32);
 #else
 	compat32 = false;
 #endif
+
+	error = pget((pid_t)name[0], PGET_NOTWEXIT, &p);
+	if (error != 0)
+		return (error);
+
+	_PHOLD(p);
+	execve_block_wait(td, p);
+	error = p_candebug(td, p);
+	if (error != 0)
+		goto out1;
+	PROC_UNLOCK(p);
 
 	s = sbuf_new_for_sysctl(&sm, NULL, 0, req);
 	if (s == NULL) {
@@ -3370,7 +3412,11 @@ sysctl_kern_proc_kqueue(SYSCTL_HANDLER_ARGS)
 	sbuf_delete(s);
 
 out:
-	PRELE(p);
+	PROC_LOCK(p);
+out1:
+	execve_unblock(td, p);
+	_PRELE(p);
+	PROC_UNLOCK(p);
 	return (error);
 }
 

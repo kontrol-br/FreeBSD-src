@@ -41,6 +41,7 @@
 #include <sys/event.h>			/* For struct klist. */
 #ifdef _KERNEL
 #include <sys/_eventhandler.h>
+#include <sys/limits.h>
 #endif
 #include <sys/_exterr.h>
 #include <sys/condvar.h>
@@ -530,6 +531,8 @@ enum {
 #define	TDB_BOUNDARY	0x00008000 /* ptracestop() at boundary */
 #define	TDB_COREDUMPREQ	0x00010000 /* Coredump request */
 #define	TDB_SCREMOTEREQ	0x00020000 /* Remote syscall request */
+#define	TDB_REMOTEREQ	(TDB_COREDUMPREQ | TDB_SCREMOTEREQ)
+#define	TDB_INREMOTEREQ	0x00080000 /* Remote request is running */
 
 /*
  * "Private" flags kept in td_pflags:
@@ -777,6 +780,7 @@ struct proc {
 
 	TAILQ_HEAD(, kq_timer_cb_data)	p_kqtim_stop;	/* (c) */
 	LIST_ENTRY(proc) p_jaillist;	/* (d) Jail process linkage. */
+	u_int		p_execblock;	/* (c) Blockers for execve. */
 };
 
 #define	p_session	p_pgrp->pg_session
@@ -843,7 +847,7 @@ struct proc {
 #define	P_STATCHILD	0x08000000	/* Child process stopped or exited. */
 #define	P_INMEM		0x10000000	/* Loaded into memory, always set. */
 #define	P_UNUSED1	0x20000000	/* --available-- */
-#define	P_UNUSED2	0x40000000	/* --available-- */
+#define	P_INEXEC_WAIT	0x40000000	/* Waiters for P_INEXEC/p_execblock */
 #define	P_PPTRACE	0x80000000	/* PT_TRACEME by vforked child. */
 
 #define	P_STOPPED	(P_STOPPED_SIG|P_STOPPED_SINGLE|P_STOPPED_TRACE)
@@ -1029,18 +1033,24 @@ extern pid_t pid_max;
 	KASSERT((p)->p_lock == 0, ("process %p held", p));		\
 } while (0)
 
+/*
+ * COW generation numbers can't be reused, as a sleeping thread may hold one
+ * indefinitely.  Thus, the counter is saturating, and once saturated, threads
+ * will always take the slow path.
+ */
+#define	PROC_COW_MAX	UINT_MAX
+
 #define	PROC_UPDATE_COW(p) do {						\
 	struct proc *_p = (p);						\
 	PROC_LOCK_ASSERT((_p), MA_OWNED);				\
-	atomic_store_int(&_p->p_cowgen, _p->p_cowgen + 1);		\
+	if (_p->p_cowgen != PROC_COW_MAX)				\
+		atomic_store_int(&_p->p_cowgen, _p->p_cowgen + 1);	\
 } while (0)
 
-#define	PROC_COW_CHANGECOUNT(td, p) ({					\
-	struct thread *_td = (td);					\
+#define	PROC_COW_GET(p) ({						\
 	struct proc *_p = (p);						\
-	MPASS(_td == curthread);					\
 	PROC_LOCK_ASSERT(_p, MA_OWNED);					\
-	_p->p_cowgen - _td->td_cowgen;					\
+	_p->p_cowgen == PROC_COW_MAX ? 0 : _p->p_cowgen;		\
 })
 
 /* Control whether or not it is safe for curthread to sleep. */

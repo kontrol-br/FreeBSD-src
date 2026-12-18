@@ -45,6 +45,7 @@
 #include <sys/mutex.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
+#include <sys/ptrace.h>
 #include <sys/refcount.h>
 #include <sys/racct.h>
 #include <sys/resourcevar.h>
@@ -657,7 +658,9 @@ kern_proc_setrlimit(struct thread *td, struct proc *p, u_int which,
 	struct rlimit *alimp;
 	struct rlimit oldssiz;
 	int error;
+	bool sync;
 
+	MPASS(td == curthread);
 	if (which >= RLIM_NLIMITS)
 		return (EINVAL);
 
@@ -734,9 +737,15 @@ kern_proc_setrlimit(struct thread *td, struct proc *p, u_int which,
 		p->p_sysent->sv_fixlimit(limp, which);
 	*alimp = *limp;
 	p->p_limit = newlim;
+	sync = p == td->td_proc && p->p_cowgen == td->td_cowgen;
 	PROC_UPDATE_COW(p);
+
+	/*
+	 * Sync now if possible, to avoid re-locking the proc upon the next
+	 * system call.
+	 */
 	oldlim_td = NULL;
-	if (td == curthread && PROC_COW_CHANGECOUNT(td, p) == 1) {
+	if (sync) {
 		oldlim_td = lim_cowsync();
 		thread_cow_synced(td);
 	}
@@ -807,11 +816,11 @@ sys_getrlimit(struct thread *td, struct getrlimit_args *uap)
 }
 
 static int
-getrlimitusage_one(struct proc *p, u_int which, int flags, rlim_t *res)
+getrlimitusage_one(struct proc *p, struct vmspace *vm, u_int which, int flags,
+    rlim_t *res)
 {
 	struct thread *td;
 	struct uidinfo *ui;
-	struct vmspace *vm;
 	uid_t uid;
 	int error;
 
@@ -822,7 +831,6 @@ getrlimitusage_one(struct proc *p, u_int which, int flags, rlim_t *res)
 	PROC_UNLOCK(p);
 
 	ui = uifind(uid);
-	vm = vmspace_acquire_ref(p);
 
 	switch (which) {
 	case RLIMIT_CPU:
@@ -903,7 +911,6 @@ getrlimitusage_one(struct proc *p, u_int which, int flags, rlim_t *res)
 		break;
 	}
 
-	vmspace_free(vm);
 	uifree(ui);
 	return (error);
 }
@@ -911,12 +918,15 @@ getrlimitusage_one(struct proc *p, u_int which, int flags, rlim_t *res)
 int
 sys_getrlimitusage(struct thread *td, struct getrlimitusage_args *uap)
 {
+	struct proc *p;
 	rlim_t res;
 	int error;
 
 	if ((uap->flags & ~(GETRLIMITUSAGE_EUID)) != 0)
 		return (EINVAL);
-	error = getrlimitusage_one(curproc, uap->which, uap->flags, &res);
+	p = curproc;
+	error = getrlimitusage_one(p, p->p_vmspace, uap->which, uap->flags,
+	    &res);
 	if (error == 0)
 		error = copyout(&res, uap->res, sizeof(res));
 	return (error);
@@ -1781,6 +1791,8 @@ sysctl_kern_proc_rlimit_usage(SYSCTL_HANDLER_ARGS)
 {
 	rlim_t resval[RLIM_NLIMITS];
 	struct proc *p;
+	struct thread *td;
+	struct vmspace *vm;
 	size_t len;
 	int error, *name, i;
 
@@ -1790,15 +1802,20 @@ sysctl_kern_proc_rlimit_usage(SYSCTL_HANDLER_ARGS)
 	if (req->newptr != NULL)
 		return (EINVAL);
 
-	error = pget((pid_t)name[0], PGET_WANTREAD, &p);
+	td = curthread;
+	error = pget((pid_t)name[0], PGET_HOLD | PGET_NOTWEXIT, &p);
 	if (error != 0)
 		return (error);
+	error = proc_vmspace_ref(td, p, PRVM_BLOCK_EXEC |
+	    PRVM_CHECK_VISIBILITY, &vm);
+	if (error != 0)
+		goto out;
 
 	if ((u_int)arg2 == 1) {
 		len = sizeof(resval);
 		memset(resval, 0, sizeof(resval));
 		for (i = 0; i < RLIM_NLIMITS; i++) {
-			error = getrlimitusage_one(p, (unsigned)i, 0,
+			error = getrlimitusage_one(p, vm, (unsigned)i, 0,
 			    &resval[i]);
 			if (error == ENXIO) {
 				resval[i] = -1;
@@ -1809,7 +1826,7 @@ sysctl_kern_proc_rlimit_usage(SYSCTL_HANDLER_ARGS)
 		}
 	} else {
 		len = sizeof(resval[0]);
-		error = getrlimitusage_one(p, (unsigned)name[1], 0,
+		error = getrlimitusage_one(p, vm, (unsigned)name[1], 0,
 		    &resval[0]);
 		if (error == ENXIO) {
 			resval[0] = -1;
@@ -1818,6 +1835,8 @@ sysctl_kern_proc_rlimit_usage(SYSCTL_HANDLER_ARGS)
 	}
 	if (error == 0)
 		error = SYSCTL_OUT(req, resval, len);
+	proc_vmspace_unref(td, p, PRVM_BLOCK_EXEC | PRVM_CHECK_VISIBILITY, vm);
+out:
 	PRELE(p);
 	return (error);
 }

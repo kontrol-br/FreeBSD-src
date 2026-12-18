@@ -51,6 +51,9 @@
 #   xargs -n1 | sort | uniq -d;
 # done
 
+# FreeBSD-SA-26:73.caroot - remove the former trusted path
+OLD_FILES+=usr/share/certs/trusted/emSign_ECC_Root_CA_-_G3.pem
+
 # 20260324: test file renamed
 OLD_FILES+=usr/tests/sys/netinet/tcp_implied_connect
 
