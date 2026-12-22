@@ -1,5 +1,8 @@
 include		GENERIC
 
+# SPMC is unused on appliances and can panic during probe (pfSense #17080).
+options		ACPI_NO_SPMC
+
 nooptions	KDB_TRACE
 options 	DDB
 
